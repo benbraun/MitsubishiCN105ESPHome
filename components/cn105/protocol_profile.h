@@ -24,6 +24,10 @@ class Cn105ProtocolProfile {
     virtual bool allow_operation(ProfileFeature feature) { return supports(feature); }
     virtual bool accepts_handshake(uint8_t command, uint8_t profile) const = 0;
     virtual void reset() {}
+    virtual bool can_send_settings() const { return true; }
+    // Ask for one more settings reply at the end of the poll cycle, just before a write.
+    virtual bool wants_settings_recheck() const { return false; }
+    virtual void check_settings_timeout() {}
     virtual const char* mode_setting(const char* setting) const = 0;
     virtual const char* fan_setting(const char* setting) const = 0;
     virtual const char* wide_vane_setting() { return nullptr; }

@@ -20,6 +20,18 @@ void log_unknown_status_byte_once(const char* field, uint8_t byte_value) {
 
 }  // namespace
 
+bool HeatPumpProfile::AirflowWrite::observe(const char*& previous, const char* reported, const char*& queued,
+                                           bool managed, uint32_t poll_ms) {
+    if (reported == nullptr) return false;
+    const bool changed = previous && strcmp(previous, reported) != 0;
+    const bool echo = value && strcmp(value, reported) == 0 &&
+        !cn105_protocol::HeatCoolController::readback_expired(CUSTOM_MILLIS - sent_ms, poll_ms);
+    previous = reported;
+    if (changed || echo) value = nullptr;
+    if (managed && changed && !echo) queued = nullptr;
+    return changed && !echo;
+}
+
 const char* HeatPumpProfile::mode_setting(const char* setting) const {
     const int index = cn105_protocol::lookup_index(MODE_MAP, 5, setting);
     return MODE_MAP[index >= 0 ? index : 0];
@@ -64,13 +76,9 @@ void HeatPumpProfile::decode_settings() {
     ESP_LOGD("Decoder", "[iSee  : %d]", receivedSettings.iSee);
     ESP_LOGD("Decoder", "[Mode  : %s]", receivedSettings.mode);
 
-    const bool half_degrees_known = this->use_temperature_encoding_b_latched_;
     receivedSettings.temperature = this->decodeSettingsTemperature(hp_.data);
-    // Setpoints read in whole degrees so far were coarser readings of the same ones.
-    if (!half_degrees_known && this->use_temperature_encoding_b_latched_) heat_cool_.precision_changed();
-    const bool carries_temperature = HeatPumpProtocol::carries_temperature(hp_.data,
-        hp_.use_msz_a24na_setpoint_table_, this->use_temperature_encoding_b_latched_);
-    settings_carry_temperature_ = carries_temperature;
+    const bool carries_temperature = HeatPumpProtocol::carries_temperature(hp_.data, hp_.use_msz_a24na_setpoint_table_);
+    const bool coarse = this->use_temperature_encoding_b_latched_ && hp_.data[11] == 0;
 
     ESP_LOGD("Decoder", "[Temp °C: %f]", receivedSettings.temperature);
 
@@ -86,8 +94,8 @@ void HeatPumpProfile::decode_settings() {
     }
     ESP_LOGD("Decoder", "[Fan: %s]", receivedSettings.fan);
 
+    const auto vane_opt = cn105_protocol::lookup_value_opt(VANE_MAP, VANE, 7, hp_.data[7]);
     {
-        auto vane_opt = cn105_protocol::lookup_value_opt(VANE_MAP, VANE, 7, hp_.data[7]);
         if (vane_opt) {
             receivedSettings.vane = *vane_opt;
         } else {
@@ -99,12 +107,13 @@ void HeatPumpProfile::decode_settings() {
         ESP_LOGD("Decoder", "[Vane: %s]", receivedSettings.vane);
     }
 
+    const char* reported_wide_vane = nullptr;
     // --- START OF MODIFIED SECTION - Reverted widevane section back to more or less original state
     if ((hp_.data[10] != 0) && (hp_.traits_.supports_swing_mode(climate::CLIMATE_SWING_HORIZONTAL))) {    // wideVane is not always supported
         uint8_t wideVaneByte = hp_.data[10] & 0x0F;
         auto wideVane_opt = cn105_protocol::lookup_value_opt(WIDEVANE_MAP, WIDEVANE, 8, wideVaneByte);
         if (wideVane_opt) {
-            receivedSettings.wideVane = *wideVane_opt;
+            receivedSettings.wideVane = reported_wide_vane = *wideVane_opt;
         } else {
             ESP_LOGW("Decoder", "Unknown wideVane byte 0x%02X — keeping previous value", wideVaneByte);
             // Guard against null: on the first settings packet currentSettings.wideVane
@@ -172,21 +181,109 @@ void HeatPumpProfile::decode_settings() {
 
     // --- AIRFLOW CONTROL END
 
-    // Only a reply whose power and mode bytes were read can tell who set the head.
-    const bool released = this->managesHeatCool() && power_opt && mode_opt &&
-        HeatPumpProtocol::heat_cool_released(heat_cool_, receivedSettings, carries_temperature, CUSTOM_MILLIS,
-                                             hp_.get_update_interval());
+    SettingsEvidence evidence;
+    evidence.valid = power_opt && mode_opt;
+    evidence.carries = carries_temperature;
+    evidence.coarse = coarse;
+    evidence.running = power_opt && power_byte == POWER[1];
+    evidence.off = power_opt && power_byte == POWER[0];
+    evidence.fan = fan_opt.value_or(nullptr);
+    evidence.vane = vane_opt.value_or(nullptr);
+    evidence.wide_vane = reported_wide_vane;
+
+    const bool released = this->trackBandControl(receivedSettings, evidence);
     if (released) this->releaseHeatCool(receivedSettings);
-    if (heat_cool_queued_ && !heat_cool_.queued()) {
-        // The reply shows the request after all. Its repeat has nothing left to do.
-        HeatPumpProtocol::cancel_heat_cool(hp_.wantedSettings);
-        heat_cool_queued_ = false;
-    }
     hp_.heatpumpUpdate(receivedSettings);
-    if (released) {
+    const bool queued = this->validateAutomaticCommand(evidence);
+    this->persistConfirmedBand();
+    if (released || queued) {
         this->update_action();
         hp_.publish_state();
     }
+}
+
+// Ownership evidence for band control. Returns true when band control has to stop:
+// the remote or another controller chose a power, mode or setpoint, or the head
+// went off. Fan and vane changes made with the remote are followed, not fought.
+bool HeatPumpProfile::trackBandControl(const heatpumpSettings& received, const SettingsEvidence& evidence) {
+    const bool managed = this->managesHeatCool();
+    bool released = false;
+    if (hp_.auto_band_control_ && evidence.valid) {
+        this->observeAirflow(evidence, managed);
+        released = managed && this->headLeftBandControl(received, evidence);
+        waiting_for_settings_ = false;
+        last_report_.mode = received.mode;
+        last_report_.iSee = received.iSee;
+        hp_.currentSettings.iSee = received.iSee;  // A change to this bit alone bypasses heatpumpUpdate().
+    }
+    released |= managed && this->switchedOff(evidence);
+    this->recordReport(received, evidence);
+    return released;
+}
+
+// A vane or fan chosen with the remote supersedes an older one still queued from HA.
+void HeatPumpProfile::observeAirflow(const SettingsEvidence& evidence, bool managed) {
+    const auto poll_ms = hp_.get_update_interval();
+    sent_fan_.observe(last_report_.fan, evidence.fan, hp_.wantedSettings.fan, managed, poll_ms);
+    sent_vane_.observe(last_report_.vane, evidence.vane, hp_.wantedSettings.vane, managed, poll_ms);
+    sent_wide_vane_.observe(last_report_.wideVane, evidence.wide_vane, hp_.wantedSettings.wideVane, managed, poll_ms);
+}
+
+bool HeatPumpProfile::headLeftBandControl(const heatpumpSettings& received, const SettingsEvidence& evidence) {
+    if (this->reconnectChanged(received, evidence)) return true;
+    if (heat_cool_.drive() == cn105_protocol::HeatCoolDrive::NONE) return true;
+    return HeatPumpProtocol::heat_cool_released(heat_cool_, received, evidence.carries, CUSTOM_MILLIS,
+                                                hp_.get_update_interval(), evidence.coarse);
+}
+
+// The handshake clears currentSettings. Only an unchanged, complete first report can
+// authorize an HA request left in the queue across that boundary.
+bool HeatPumpProfile::reconnectChanged(const heatpumpSettings& received, const SettingsEvidence& evidence) const {
+    if (!waiting_for_settings_ || !heat_cool_request_queued_) return false;
+    return last_report_.power != received.power || last_report_.mode != received.mode ||
+        last_report_.iSee != received.iSee || !last_report_precise_ || !evidence.carries || evidence.coarse ||
+        last_report_.temperature != received.temperature;
+}
+
+// A valid OFF transition is authoritative even when the mode byte is unknown.
+bool HeatPumpProfile::switchedOff(const SettingsEvidence& evidence) const {
+    return evidence.off && last_report_.power == POWER_MAP[1];
+}
+
+void HeatPumpProfile::recordReport(const heatpumpSettings& received, const SettingsEvidence& evidence) {
+    if (!hp_.auto_band_control_ || waiting_for_settings_) return;
+    if (evidence.running || evidence.off) last_report_.power = received.power;
+    last_report_precise_ = evidence.precise();
+    last_report_.temperature = evidence.valid && evidence.carries ? received.temperature : NAN;
+}
+
+// Room and direction are polled after settings. A decision taken on them becomes a
+// SET only after a complete, running settings reply; the SET leaves only while the
+// last settings reply still shows that state (wants_settings_recheck() asks for one
+// at the end of the poll cycle, after the telemetry).
+bool HeatPumpProfile::validateAutomaticCommand(const SettingsEvidence& evidence) {
+    const bool usable = evidence.precise() && evidence.running;
+    // Telemetry from before a link drop is not a basis for a decision.
+    const bool decided = telemetry_received_ &&
+        !cn105_protocol::HeatCoolController::readback_expired(CUSTOM_MILLIS - telemetry_ms_, hp_.get_update_interval());
+    const bool direction = direction_received_;
+    telemetry_received_ = direction_received_ = false;
+    if (heat_cool_queued_) {
+        settings_fresh_ = usable && this->showsValidatedState();
+        if (!settings_fresh_) this->cancelAutomaticCommand();
+        return false;
+    }
+    if (!decided || !usable || !this->managesHeatCool() || !this->queueHeatCoolCommand(false, direction)) return false;
+    validated_report_ = last_report_;
+    settings_fresh_ = true;
+    hp_.wantedSettings.hasChanged = true;
+    hp_.wantedSettings.lastChange = static_cast<int32_t>(CUSTOM_MILLIS - hp_.debounce_delay_);
+    return true;
+}
+
+bool HeatPumpProfile::showsValidatedState() const {
+    return last_report_.power == validated_report_.power && last_report_.mode == validated_report_.mode &&
+        last_report_.iSee == validated_report_.iSee && last_report_.temperature == validated_report_.temperature;
 }
 
 void HeatPumpProfile::decode_status() {
@@ -301,6 +398,17 @@ bool HeatPumpProfile::decode_submode() {
     }
 
     if (this->managesHeatCool()) {
+        if (sub_mode_opt && strcmp(*sub_mode_opt, "OFF") == 0) {
+            // A newer OFF indication can still arrive between validation and TX.
+            // Let the next 0x02 supply the authoritative power and mode for HA.
+            telemetry_received_ = direction_received_ = false;
+            if (heat_cool_queued_ || (heat_cool_request_queued_ && last_report_.power == POWER_MAP[1])) {
+                this->releaseHeatCool(hp_.currentSettings);
+                this->update_action();
+                climate_changed = true;
+            }
+            return climate_changed;
+        }
         // Refresh even when consecutive 0x09 replies carry the same direction.
         // An unrecognised byte must not refresh the decoder's cached direction.
         if (auto_sub_mode_opt) {
@@ -353,13 +461,6 @@ void HeatPumpProfile::decode_hvac_options() {
 
 void HeatPumpProfile::apply_received_settings(heatpumpSettings& settings) {
 
-    if (heat_cool_queued_ && HeatPumpProtocol::supersedes_queued_heat_cool(settings)) {
-        // The remote switched the head off before the queued command was written.
-        ESP_LOGD("control", "HEAT_COOL drops its queued command: the unit reports %s %s", settings.power, settings.mode);
-        HeatPumpProtocol::cancel_heat_cool(hp_.wantedSettings);
-        heat_cool_queued_ = false;
-    }
-
     // A HEAT_COOL request Home Assistant made is judged by its readback, with a deadline.
     // Until then a reply can show the state from before it or half of it, such as the
     // power without the mode. Following that would end band control on a request that
@@ -369,8 +470,6 @@ void HeatPumpProfile::apply_received_settings(heatpumpSettings& settings) {
     if ((hp_.wantedSettings.mode == nullptr) && (hp_.wantedSettings.power == nullptr) && !request_in_flight) {        // to prevent overwriting a user demand
         this->reconcile_power_mode(settings, true);
     }
-
-    this->reevaluate_heat_cool();
 
     this->update_action();       // update action info on HA climate component
 
@@ -403,11 +502,8 @@ void HeatPumpProfile::reconcile_power_mode(heatpumpSettings& settings, bool upda
         hp_.supports_dual_setpoint_, updateCurrentSettings);
     if (!updateCurrentSettings) return;
     if (managed && !this->managesHeatCool()) {
-        // The remote switched the head off, or to DRY or FAN. Otherwise restore_setpoints
-        // would bring HEAT_COOL back after a reboot.
+        // Persist the native mode selected at the head.
         this->save_setpoints();
-    } else if (managed && settings.mode != nullptr && settings.power != nullptr && strcmp(settings.power, "ON") == 0) {
-        heat_cool_.adopt(settings.mode, settings_carry_temperature_ ? settings.temperature : NAN, CUSTOM_MILLIS);
     }
 }
 
@@ -548,17 +644,34 @@ bool HeatPumpProfile::shouldIgnoreIncomingVane(const heatpumpSettings& settings)
 }
 
 void HeatPumpProfile::encode_control(uint8_t* packet) {
-    const char* vane = heat_cool_queued_
-        ? HeatPumpProtocol::vane_for_automatic_packet(hp_.wantedSettings, hp_.currentSettings, CUSTOM_MILLIS,
-                                                      RECEIVED_SETPOINT_GRACE_WINDOW_MS)
-        : HeatPumpProtocol::vane_for_packet(hp_.wantedSettings);
     HeatPumpProtocol::encode_control(packet, hp_.wantedSettings, hp_.currentSettings, this->use_temperature_encoding_b_,
         hp_.use_msz_a24na_setpoint_table_, this->wide_vane_adjust_,
-        hp_.vane_type_ == CN105Climate::VaneType::SPLIT_HORIZONTAL, vane);
+        hp_.vane_type_ == CN105Climate::VaneType::SPLIT_HORIZONTAL, this->vaneForSet());
+}
+
+// Every SET carries vane bits: some heads move the vane to its default on a SET
+// without them (7e94ff2). Without band control that is the last vane chosen in HA.
+// With it, a vane chosen with the remote is kept: the SET repeats an HA vane the head
+// has not reported yet, otherwise the vane the head reports.
+const char* HeatPumpProfile::vaneForSet() const {
+    if (!hp_.auto_band_control_) return HeatPumpProtocol::vane_for_packet(hp_.wantedSettings);
+    if (hp_.wantedSettings.vane != nullptr) return hp_.wantedSettings.vane;
+    if (sent_vane_.value != nullptr) return sent_vane_.value;
+    return last_report_.vane;
 }
 
 void HeatPumpProfile::apply_wanted_settings() {
 
+    if (heat_cool_queued_ || heat_cool_request_queued_) settings_watch_ms_ = CUSTOM_MILLIS;
+    // Start the dwell and readback clocks for an automatic drive only at TX.
+    if (heat_cool_queued_) {
+        heat_cool_.requested(heat_cool_queued_->drive, heat_cool_queued_->setpoint, false, CUSTOM_MILLIS);
+    }
+    if (hp_.auto_band_control_) {
+        if (hp_.wantedSettings.fan) sent_fan_ = {hp_.wantedSettings.fan, CUSTOM_MILLIS};
+        if (hp_.wantedSettings.vane) sent_vane_ = {hp_.wantedSettings.vane, CUSTOM_MILLIS};
+        if (hp_.wantedSettings.wideVane) sent_wide_vane_ = {hp_.wantedSettings.wideVane, CUSTOM_MILLIS};
+    }
     if ((hp_.wantedSettings.mode != nullptr) || (hp_.wantedSettings.power != nullptr)) {
         this->reconcile_power_mode(hp_.wantedSettings, false);
         this->update_action();       // update action info on HA climate component
@@ -599,8 +712,9 @@ void HeatPumpProfile::apply_wanted_settings() {
         setting_written_ = true;
         setting_written_ms_ = CUSTOM_MILLIS;
     }
-    heat_cool_queued_ = false;
+    heat_cool_queued_.reset();
     heat_cool_request_queued_ = false;
+    this->persistConfirmedBand();  // a restart before the readback does not repeat it
 }
 
 void HeatPumpProfile::control_mode() {
@@ -611,7 +725,7 @@ void HeatPumpProfile::control_mode() {
     if (heat_cool_queued_ || (heat_cool_request_queued_ && hp_.mode != climate::CLIMATE_MODE_HEAT_COOL)) {
         HeatPumpProtocol::cancel_heat_cool(hp_.wantedSettings);
     }
-    heat_cool_queued_ = false;
+    heat_cool_queued_.reset();
     if (hp_.mode != climate::CLIMATE_MODE_HEAT_COOL) {
         heat_cool_request_queued_ = false;
         heat_cool_ = {};
@@ -689,6 +803,12 @@ bool HeatPumpProfile::process_temperature_change(const esphome::climate::Climate
         return false;
     } else {
         ESP_LOGD("control", "A temperature setpoint value has been provided...");
+    }
+
+    if (this->managesHeatCool() && (std::isinf(call.get_target_temperature_low().value_or(NAN)) ||
+                                   std::isinf(call.get_target_temperature_high().value_or(NAN)))) {
+        ESP_LOGW("control", "Ignoring an infinite HEAT_COOL band edge");
+        return false;
     }
 
     float temp_low = NAN;
@@ -1033,32 +1153,42 @@ void HeatPumpProfile::requestHeatCool(bool switch_on) {
     // What the head last reported is the state this request replaces. A reply that
     // shows neither is the remote. A command written a moment ago may not be in that
     // report yet.
-    if (hp_.currentSettings.mode != nullptr) {
-        heat_cool_.observed(hp_.currentSettings.mode,
-                            hp_.currentSettings.temperature > 0.0f ? hp_.currentSettings.temperature : NAN,
+    if (last_report_.mode != nullptr) {
+        heat_cool_.observed(last_report_.mode, last_report_.temperature,
                             setting_written_ ? CUSTOM_MILLIS - setting_written_ms_ : UINT32_MAX,
-                            hp_.get_update_interval());
+                            hp_.get_update_interval(), last_report_.iSee);
     }
     this->queueHeatCoolCommand(true, false, switch_on);
 }
 
-bool HeatPumpProfile::queueHeatCoolCommand(bool user_command, bool direction_reply, bool switch_on) {
+std::optional<cn105_protocol::HeatCoolCommand> HeatPumpProfile::heatCoolDecision(bool user_command, bool direction_reply,
+                                                                                bool pending) {
     const bool encoding_b = this->use_temperature_encoding_b_;
     const bool special_table = hp_.use_msz_a24na_setpoint_table_;
     // The room reading as the head reports it. The displayed one is rounded to the
     // Fahrenheit table, which would move the switching points.
-    const auto command = heat_cool_.update(hp_.currentStatus.roomTemperature, hp_.getTargetTemperatureLow(),
-        hp_.getTargetTemperatureHigh(), hp_.wantedSettings.hasChanged || hp_.wantedSettings.hasBeenSent,
-        user_command, direction_reply, CUSTOM_MILLIS, hp_.get_update_interval(),
-        [encoding_b, special_table](float setpoint) {
-            return HeatPumpProtocol::readback_temperature(setpoint, encoding_b, special_table);
-        });
+    const auto quantize = [encoding_b, special_table](float setpoint) {
+        return HeatPumpProtocol::readback_temperature(setpoint, encoding_b, special_table);
+    };
+    return heat_cool_.next_command(hp_.currentStatus.roomTemperature, hp_.getTargetTemperatureLow(),
+        hp_.getTargetTemperatureHigh(), pending, user_command, direction_reply, CUSTOM_MILLIS, hp_.get_update_interval(), quantize);
+}
+
+bool HeatPumpProfile::queueHeatCoolCommand(bool user_command, bool direction_reply, bool switch_on) {
+    const auto command = this->heatCoolDecision(user_command, direction_reply,
+                                                hp_.wantedSettings.hasChanged || hp_.wantedSettings.hasBeenSent);
     if (!command) return false;
+    if (user_command) {
+        settings_watch_ms_ = CUSTOM_MILLIS;
+        const float target = HeatPumpProtocol::readback_temperature(command->setpoint, use_temperature_encoding_b_,
+                                                                    hp_.use_msz_a24na_setpoint_table_);
+        heat_cool_.requested(command->drive, target, true, CUSTOM_MILLIS);
+    }
     ESP_LOGD("control", "HEAT_COOL requests %s at %.1f C", cn105_protocol::heat_cool_mode_name(command->drive),
         command->setpoint);
-    HeatPumpProtocol::queue_heat_cool(hp_.wantedSettings, *command, encoding_b, special_table, CUSTOM_MILLIS,
-                                      switch_on);
-    heat_cool_queued_ = !user_command;
+    HeatPumpProtocol::queue_heat_cool(hp_.wantedSettings, *command, use_temperature_encoding_b_,
+                                      hp_.use_msz_a24na_setpoint_table_, CUSTOM_MILLIS, switch_on);
+    heat_cool_queued_ = user_command ? std::nullopt : command;
     heat_cool_request_queued_ = user_command;
     return true;
 }
@@ -1076,37 +1206,93 @@ void HeatPumpProfile::orderHeatCoolBand() {
 }
 
 void HeatPumpProfile::releaseHeatCool(const heatpumpSettings& settings) {
-    // The remote or another controller chose this power, mode or setpoint. Follow it the
-    // way DRY, FAN and OFF are followed, until Home Assistant selects HEAT_COOL again.
-    ESP_LOGI("control", "HEAT_COOL band control stops: the unit reports %s, %s at %.1f C, which was not requested",
-        settings.power, settings.mode, settings.temperature);
-    if (heat_cool_queued_) HeatPumpProtocol::cancel_heat_cool(hp_.wantedSettings);
-    heat_cool_queued_ = false;
+    // Follow the head until Home Assistant selects HEAT_COOL again.
+    ESP_LOGI("control", "Leaving HEAT_COOL. Last reported power %s, mode %s, target %.1f C",
+        settings.power ? settings.power : "unknown", settings.mode ? settings.mode : "unknown", settings.temperature);
+    if (heat_cool_queued_ || heat_cool_request_queued_) {
+        // Only the explicit HEAT_COOL selection owns the queued ON. Preserve any
+        // independent fan, vane or power-off request sharing this transmit slot.
+        if (heat_cool_request_queued_ && hp_.wantedSettings.power && strcmp(hp_.wantedSettings.power, "ON") == 0) {
+            hp_.wantedSettings.power = nullptr;
+        }
+        HeatPumpProtocol::cancel_heat_cool(hp_.wantedSettings);
+    }
+    HeatPumpProtocol::clear_empty_control(hp_.wantedSettings);
+    hp_.wantedSettings.last_user_temperature_ms = 0;
+    hp_.wantedSettings.last_user_vane_ms = 0;
+    heat_cool_queued_.reset();
     heat_cool_request_queued_ = false;
     hp_.mode = HeatPumpProtocol::released_mode(settings.power, settings.mode);
     heat_cool_ = {};
-    // Otherwise restore_setpoints would bring HEAT_COOL back after a reboot.
+    telemetry_received_ = direction_received_ = false;
+    // Record the handoff even if restore_setpoints is used with another configuration later.
     this->save_setpoints();
+    this->persistConfirmedBand();
 }
 
 void HeatPumpProfile::reset() {
     // A command queued for the session that ended was decided on what that session reported.
-    if (heat_cool_queued_) HeatPumpProtocol::cancel_heat_cool(hp_.wantedSettings);
-    heat_cool_queued_ = false;
-    heat_cool_.reconnected();
+    if (heat_cool_queued_) this->cancelAutomaticCommand();
+    telemetry_received_ = direction_received_ = false;
+    waiting_for_settings_ = hp_.auto_band_control_;
+    heat_cool_.reconnected(CUSTOM_MILLIS);
+}
+
+bool HeatPumpProfile::can_send_settings() const {
+    if (!hp_.auto_band_control_) return true;
+    if (!hp_.wantedSettings.hasChanged || (waiting_for_settings_ && heat_cool_request_queued_)) return false;
+    return !heat_cool_queued_ || settings_fresh_;
+}
+
+bool HeatPumpProfile::wants_settings_recheck() const {
+    return hp_.auto_band_control_ && heat_cool_queued_.has_value() && !settings_fresh_;
+}
+
+// Only a written command waiting for its readback has a deadline. Settings that stop
+// arriving otherwise (a link drop) change nothing: nothing is sent without a fresh
+// settings reply, and a reconnect compares the head with the last confirmed state.
+void HeatPumpProfile::check_settings_timeout() {
+    if (!this->managesHeatCool() || !heat_cool_.awaiting_readback() ||
+        !cn105_protocol::HeatCoolController::readback_expired(CUSTOM_MILLIS - settings_watch_ms_, hp_.get_update_interval())) return;
+    this->giveUpOrRelease();
+}
+
+// An automatic command is given up and band control continues from the state before
+// it. A request from Home Assistant ends band control and shows the last report.
+void HeatPumpProfile::giveUpOrRelease() {
+    if (heat_cool_.give_up(CUSTOM_MILLIS)) {
+        ESP_LOGW("control", "HEAT_COOL command not confirmed before the readback deadline; not repeating it");
+        return;
+    }
+    ESP_LOGW("control", "No confirmed HEAT_COOL settings before the readback deadline");
+    this->releaseHeatCool(last_report_);
+    this->reconcile_power_mode(last_report_, true);
+    if (last_report_.mode && std::isfinite(last_report_.temperature)) {
+        this->update_target_temperatures(last_report_.temperature);
+        hp_.currentSettings.temperature = last_report_.temperature;
+    }
+    this->update_action();
+    hp_.publish_state();
+}
+
+void HeatPumpProfile::cancelAutomaticCommand() {
+    HeatPumpProtocol::cancel_heat_cool(hp_.wantedSettings);
+    hp_.wantedSettings.last_user_temperature_ms = 0;
+    heat_cool_queued_.reset();
 }
 
 void HeatPumpProfile::reevaluate_heat_cool(bool direction_reply) {
-    if (!this->managesHeatCool()) {
-        if (heat_cool_.drive() != cn105_protocol::HeatCoolDrive::NONE) heat_cool_ = {};
-        return;
-    }
-    if (this->queueHeatCoolCommand(false, direction_reply)) {
-        hp_.wantedSettings.hasChanged = true;
-        // No debounce: nobody is pressing buttons, and no poll runs while a command
-        // waits, so a long debounce_delay would end the connection before the write.
-        hp_.wantedSettings.lastChange = static_cast<int32_t>(CUSTOM_MILLIS - hp_.debounce_delay_);
-        this->update_action();
+    if (!this->managesHeatCool()) return;
+    telemetry_received_ = true;
+    telemetry_ms_ = CUSTOM_MILLIS;
+    direction_received_ |= direction_reply;
+    settings_fresh_ = false;
+    if (heat_cool_queued_) {
+        // New telemetry may veto a validated SET. A replacement still needs a later 0x02.
+        const auto next = this->heatCoolDecision(false, true, false);
+        if (!next || next->drive != heat_cool_queued_->drive || next->setpoint != heat_cool_queued_->setpoint) {
+            this->cancelAutomaticCommand();
+        }
     }
 }
 
@@ -1198,6 +1384,10 @@ void HeatPumpProfile::restore_setpoints() {
     this->setpoint_pref_ = global_preferences->make_preference<SetpointState>(
         hp_.get_object_id_hash() ^ 0x53504E54UL);  // XOR 'SPNT'
     this->setpoint_pref_ready_ = true;
+    if (hp_.auto_band_control_) {
+        this->confirmed_pref_ = global_preferences->make_preference<ConfirmedState>(
+            hp_.get_object_id_hash() ^ 0x48434350UL);  // XOR 'HCCP'
+    }
 
     SetpointState s{};
     const bool loaded = this->setpoint_pref_.load(&s);
@@ -1209,14 +1399,65 @@ void HeatPumpProfile::restore_setpoints() {
         else ESP_LOGW("restore", "restore_setpoints: saved HEAT_COOL band found but dual_setpoint not enabled; ignoring");
         return;
     }
-    // Preserve the restored HEAT_COOL band when hardware reports HEAT, COOL or AUTO.
-    // OFF and the other supported mode transitions are still reconciled normally.
-    // A band saved with crossed edges would never be acted on.
-    const cn105_protocol::DualBand band = cn105_protocol::ordered_band(s.target_low, s.target_high);
+    if (hp_.auto_band_control_ && (!std::isfinite(s.target_low) || !std::isfinite(s.target_high))) return;
+    hp_.setTargetTemperatureLow(s.target_low);
+    hp_.setTargetTemperatureHigh(s.target_high);
+    if (hp_.auto_band_control_) {
+        this->orderHeatCoolBand();
+        this->resumeConfirmedBand();
+    } else {
+        hp_.mode = climate::CLIMATE_MODE_HEAT_COOL;
+    }
+    ESP_LOGI("restore", "Restored HEAT_COOL band low=%.1f high=%.1f", hp_.getTargetTemperatureLow(), hp_.getTargetTemperatureHigh());
+}
+
+// Band control resumes after a restart only from the mode and setpoint it last saw
+// confirmed. The first settings reply has to show exactly that with the head on;
+// anything else is the remote and is followed (see reset() and decode_settings()).
+void HeatPumpProfile::resumeConfirmedBand() {
+    ConfirmedState c{};
+    if (!this->confirmed_pref_.load(&c)) return;
+    saved_confirmed_ = c;  // a stale record is overwritten at the next decode
+    if (c.version != ConfirmedState::VERSION || c.mode >= 5 || !std::isfinite(c.target)) return;
+    const char* late_mode = c.late_mode < 5 ? MODE_MAP[c.late_mode] : nullptr;
+    const char* held_mode = c.held_mode < 5 ? MODE_MAP[c.held_mode] : nullptr;
+    heat_cool_.resume({MODE_MAP[c.mode], c.target, c.isee != 0, late_mode, c.late_target, held_mode, c.held_target},
+                      CUSTOM_MILLIS);
+    if (heat_cool_.drive() == cn105_protocol::HeatCoolDrive::NONE) return;
     hp_.mode = climate::CLIMATE_MODE_HEAT_COOL;
-    hp_.setTargetTemperatureLow(band.low);
-    hp_.setTargetTemperatureHigh(band.high);
-    ESP_LOGI("restore", "restore_setpoints: restored HEAT_COOL band low=%.1f high=%.1f", band.low, band.high);
+    last_report_.power = POWER_MAP[1];
+    last_report_.mode = MODE_MAP[c.mode];
+    last_report_.iSee = c.isee != 0;
+    last_report_.temperature = c.target;
+    last_report_precise_ = true;
+    ESP_LOGI("restore", "Resuming HEAT_COOL from confirmed %s %.1f C if the head still shows it", MODE_MAP[c.mode], c.target);
+}
+
+// Kept in step with the controller. A request from Home Assistant in flight keeps the
+// previous record: after a restart its first reply either shows that state or ends band control.
+void HeatPumpProfile::persistConfirmedBand() {
+    if (!hp_.auto_band_control_ || !this->setpoint_pref_ready_) return;
+    ConfirmedState next{};
+    if (this->managesHeatCool()) {
+        const auto state = heat_cool_.confirmed();
+        if (!state) return;
+        const auto index = [](const char* name) {
+            return name ? cn105_protocol::lookup_index(MODE_MAP, 5, name) : -1;
+        };
+        const int mode = index(state->mode), late = index(state->late_mode), held = index(state->held_mode);
+        if (mode < 0) return;
+        next.version = ConfirmedState::VERSION;
+        next.mode = static_cast<uint8_t>(mode);
+        next.isee = state->isee;
+        next.target = state->target;
+        next.late_mode = late < 0 ? ConfirmedState::NO_MODE : static_cast<uint8_t>(late);
+        next.late_target = late < 0 ? NAN : state->late_target;
+        next.held_mode = held < 0 ? ConfirmedState::NO_MODE : static_cast<uint8_t>(held);
+        next.held_target = held < 0 ? NAN : state->held_target;
+    }
+    if (std::memcmp(&next, &saved_confirmed_, sizeof(next)) == 0) return;
+    if (!this->confirmed_pref_.save(&next)) return;
+    saved_confirmed_ = next;
 }
 
 void HeatPumpProfile::save_setpoints() {
@@ -1284,6 +1525,12 @@ void HeatPumpProfile::control_fan() {
 
     switch (hp_.fan_mode.value()) {
     case climate::CLIMATE_FAN_OFF:
+        if (this->managesHeatCool()) {
+            // Fan OFF is a power request. Discard the band's mode and target first.
+            heatpumpSettings off = hp_.currentSettings;
+            off.power = POWER_MAP[0];
+            this->releaseHeatCool(off);
+        }
         hp_.setPowerSetting("OFF");
         break;
     case climate::CLIMATE_FAN_QUIET:

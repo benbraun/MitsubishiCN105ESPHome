@@ -48,6 +48,9 @@ class HeatPumpProfile final : public Cn105ProtocolProfile {
     void save_setpoints() override;
     void sanitize_setpoints() override;
     void reset() override;
+    bool can_send_settings() const override;
+    bool wants_settings_recheck() const override;
+    void check_settings_timeout() override;
     void reevaluate_heat_cool(bool direction_reply = false) override;
 
  private:
@@ -58,7 +61,10 @@ class HeatPumpProfile final : public Cn105ProtocolProfile {
     uint32_t last_dual_setpoint_change_ms_ = 0;
     char last_dual_setpoint_side_ = 'N';
     using SetpointState = HeatPumpProtocol::SetpointState;
+    using ConfirmedState = HeatPumpProtocol::ConfirmedState;
     ESPPreferenceObject setpoint_pref_;
+    ESPPreferenceObject confirmed_pref_;
+    ConfirmedState saved_confirmed_{};
     bool setpoint_pref_ready_ = false;
     void handleDualSetpointBoth(float low, float high);
     void handleDualSetpointLowOnly(float low);
@@ -78,16 +84,57 @@ class HeatPumpProfile final : public Cn105ProtocolProfile {
     bool setActionFromAutoDirection();
 
     cn105_protocol::HeatCoolController heat_cool_;
-    bool heat_cool_queued_ = false;  // wantedSettings holds a mode and setpoint band control queued on its own
+    struct AirflowWrite {
+        const char* value = nullptr;
+        uint32_t sent_ms = 0;
+        bool observe(const char*& previous, const char* reported, const char*& queued, bool managed, uint32_t poll_ms);
+    };
+    AirflowWrite sent_fan_, sent_vane_, sent_wide_vane_;
+    bool telemetry_received_ = false;  // room/status or submode since the last settings reply
+    uint32_t telemetry_ms_ = 0;
+    bool direction_received_ = false;
+    heatpumpSettings last_report_;  // raw ownership evidence survives the driver's reconnect cache reset
+    bool last_report_precise_ = false;
+    bool waiting_for_settings_ = false;
+    uint32_t settings_watch_ms_ = 0;
+    std::optional<cn105_protocol::HeatCoolCommand> heat_cool_queued_;  // unsent automatic decision
+    heatpumpSettings validated_report_;  // the settings reply that made it eligible
+    bool settings_fresh_ = false;        // ... and the last reply since then still shows that state
     bool heat_cool_request_queued_ = false;  // ... or one a HEAT_COOL request from Home Assistant queued
-    bool settings_carry_temperature_ = true;  // the settings reply being applied has a setpoint of its own
     bool setting_written_ = false;            // a packet with power, mode or setpoint has been written
     uint32_t setting_written_ms_ = 0;
     bool managesHeatCool() const;
     void requestHeatCool(bool switch_on);
     bool queueHeatCoolCommand(bool user_command, bool direction_reply, bool switch_on = false);
+    void cancelAutomaticCommand();
+    std::optional<cn105_protocol::HeatCoolCommand> heatCoolDecision(bool user_command, bool direction_reply, bool pending);
     void orderHeatCoolBand();
     void releaseHeatCool(const heatpumpSettings& settings);
+
+    // What a settings reply tells band control, beyond the decoded settings.
+    struct SettingsEvidence {
+        bool valid = false;    // power and mode decoded
+        bool carries = false;  // carries a setpoint of its own
+        bool coarse = false;   // only whole degrees from a known half-degree head
+        bool running = false;  // the power byte says ON
+        bool off = false;      // the power byte says OFF
+        bool precise() const { return valid && carries && !coarse; }
+        const char* fan = nullptr;
+        const char* vane = nullptr;
+        const char* wide_vane = nullptr;
+    };
+    bool trackBandControl(const heatpumpSettings& received, const SettingsEvidence& evidence);
+    void observeAirflow(const SettingsEvidence& evidence, bool managed);
+    bool headLeftBandControl(const heatpumpSettings& received, const SettingsEvidence& evidence);
+    bool reconnectChanged(const heatpumpSettings& received, const SettingsEvidence& evidence) const;
+    bool switchedOff(const SettingsEvidence& evidence) const;
+    void recordReport(const heatpumpSettings& received, const SettingsEvidence& evidence);
+    bool validateAutomaticCommand(const SettingsEvidence& evidence);
+    bool showsValidatedState() const;
+    const char* vaneForSet() const;
+    void giveUpOrRelease();
+    void resumeConfirmedBand();
+    void persistConfirmedBand();
 };
 
 }  // namespace esphome::cn105

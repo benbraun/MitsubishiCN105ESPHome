@@ -17,6 +17,21 @@ struct HeatPumpProtocol {
         float target_low;
         float target_high;
     } __attribute__((packed));
+    // The mode and setpoint band control last saw confirmed, kept beside SetpointState so
+    // that record keeps its layout. Only written with auto_band_control.
+    struct ConfirmedState {
+        uint8_t version;
+        uint8_t mode;       // MODE_MAP index
+        uint8_t isee;
+        uint8_t late_mode;  // MODE_MAP index of an unconfirmed automatic command, NO_MODE if none
+        float target;
+        float late_target;
+        uint8_t held_mode;  // MODE_MAP index of a given-up command not to repeat, NO_MODE if none
+        uint8_t reserved[3];
+        float held_target;
+        static constexpr uint8_t VERSION = 1;
+        static constexpr uint8_t NO_MODE = 0xFF;
+    } __attribute__((packed));
     static SetpointState saved_setpoint_state(climate::ClimateMode mode, float low, float high) {
         return {1, static_cast<uint8_t>(mode), low, high};
     }
@@ -39,18 +54,15 @@ struct HeatPumpProtocol {
         wanted.last_user_temperature = wanted.temperature;
         wanted.last_user_temperature_ms = now;
     }
-    // Drops the mode and setpoint band control queued on its own. Anything else that is queued stays.
+    static void clear_empty_control(wantedHeatpumpSettings& wanted) {
+        if (wanted.power == nullptr && wanted.mode == nullptr && wanted.temperature == -1.0f &&
+            wanted.fan == nullptr && wanted.vane == nullptr && wanted.wideVane == nullptr) wanted.hasChanged = false;
+    }
+    // Drop only the fields supplied by band control.
     static void cancel_heat_cool(wantedHeatpumpSettings& wanted) {
         wanted.mode = nullptr;
         wanted.temperature = -1.0f;
-        if (wanted.power == nullptr && wanted.fan == nullptr && wanted.vane == nullptr && wanted.wideVane == nullptr)
-            wanted.hasChanged = false;
-    }
-    // A reply that shows the head off was not caused by a command that has not been
-    // written. What a running head shows is judged by HeatCoolController::settings_report():
-    // dropping a queued repeat here as well would leave its request without an end.
-    static bool supersedes_queued_heat_cool(const heatpumpSettings& settings) {
-        return settings.power != nullptr && std::strcmp(settings.power, "ON") != 0;
+        clear_empty_control(wanted);
     }
     // The setpoint a settings reply carries after `setting` was requested.
     static float readback_temperature(float setting, bool encoding_b, bool special_table) {
@@ -68,23 +80,23 @@ struct HeatPumpProtocol {
         return std::trunc(temperature);
     }
     // Whether a settings reply carries a setpoint of its own. decode_temperature() repeats
-    // the previous value otherwise, and a whole-degree reply from a head that reports
-    // half degrees is a coarser reading of the same setpoint.
-    static bool carries_temperature(const uint8_t* data, bool special_table, bool encoding_b_latched) {
+    // the previous value otherwise. A valid whole-degree field is still evidence
+    // when an earlier reply used half degrees.
+    static bool carries_temperature(const uint8_t* data, bool special_table) {
         if (special_table) return true;
         if (data[11] == 0x80) return false;
         if (data[11] != 0x00) return true;
-        return !encoding_b_latched && cn105_protocol::lookup_value_opt(TEMP_MAP, TEMP, 16, data[5]).has_value();
+        return cn105_protocol::lookup_value_opt(TEMP_MAP, TEMP, 16, data[5]).has_value();
     }
     // A settings reply for a head under band control. True when band control has to
     // stop: another controller chose what the reply shows, or the head is off although
     // a request had time to switch it on.
     static bool heat_cool_released(cn105_protocol::HeatCoolController& controller, const heatpumpSettings& received,
-                                   bool carries_temperature, uint32_t now, uint32_t poll_ms) {
+                                   bool carries_temperature, uint32_t now, uint32_t poll_ms, bool coarse = false) {
         if (received.power == nullptr || received.mode == nullptr) return false;
         if (std::strcmp(received.power, "ON") != 0) return controller.off_report(now, poll_ms);
         return controller.settings_report(received.mode, carries_temperature ? received.temperature : NAN, now,
-                                          poll_ms) == cn105_protocol::HeatCoolReadback::FOREIGN;
+                                          poll_ms, coarse, received.iSee) == cn105_protocol::HeatCoolReadback::FOREIGN;
     }
     // The climate mode once the remote has taken a head out of HEAT_COOL band control.
     static climate::ClimateMode released_mode(const char* power, const char* reported) {
@@ -229,16 +241,6 @@ struct HeatPumpProtocol {
     }
     static const char* vane_for_packet(const wantedHeatpumpSettings& wanted) {
         return wanted.vane != nullptr ? wanted.vane : wanted.last_user_vane;
-    }
-    // A command the component queued on its own repeats the vane the head reports, so
-    // that it keeps a vane chosen with the remote. A vane chosen in Home Assistant
-    // comes first until the head has had time to report it.
-    static const char* vane_for_automatic_packet(const wantedHeatpumpSettings& wanted, const heatpumpSettings& current,
-                                                 uint32_t now, uint32_t grace_ms) {
-        if (wanted.vane != nullptr || wanted.last_user_vane == nullptr || current.vane == nullptr)
-            return vane_for_packet(wanted);
-        if (wanted.last_user_vane_ms != 0 && now - wanted.last_user_vane_ms < grace_ms) return wanted.last_user_vane;
-        return current.vane;
     }
     static const char* wide_vane_setting(wantedHeatpumpSettings& wanted, const heatpumpSettings& current) {
         if (wanted.wideVane == nullptr) return current.wideVane;

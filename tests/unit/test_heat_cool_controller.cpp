@@ -43,6 +43,13 @@ protected:
         EXPECT_EQ(command->drive, drive);
         EXPECT_FLOAT_EQ(command->setpoint, setpoint);
     }
+    // At the readback deadline an unshown automatic command is given up: band control
+    // keeps the state the head still shows, without a release.
+    void expect_given_up(HeatCoolDrive kept = HeatCoolDrive::AUTO) {
+        EXPECT_EQ(report(), HeatCoolReadback::OURS);
+        EXPECT_FALSE(controller.awaiting_readback());
+        EXPECT_EQ(controller.drive(), kept);
+    }
     void report_direction(uint8_t byte) {
         const auto submode = lookup_value_opt(AUTO_SUB_MODE_MAP, AUTO_SUB_MODE, 7, byte);
         ASSERT_TRUE(submode.has_value());
@@ -134,96 +141,144 @@ TEST_F(HeatCoolControllerTest, NewBandCanReleaseDwellAndWaitsForItsReadback) {
     expect_command(HeatCoolDrive::HEAT, 19);
 }
 
-TEST_F(HeatCoolControllerTest, UnappliedCommandIsRepeatedTwiceThenTheHeadWins) {
+TEST_F(HeatCoolControllerTest, UnappliedCommandWaitsForReadbackAndIsGivenUp) {
     room = 20.5f;
     expect_request(HeatCoolDrive::HEAT, 21);
-    for (int retry = 0; retry < 2; ++retry) {
-        now += 9999;
-        EXPECT_EQ(report(), HeatCoolReadback::OURS);
-        EXPECT_FALSE(update());
-        ++now;
-        EXPECT_EQ(report(), HeatCoolReadback::OURS);
-        // Further replies before the repeat has left do not use up a retry.
-        EXPECT_EQ(report(), HeatCoolReadback::OURS);
-        expect_request(HeatCoolDrive::HEAT, 21);
-        EXPECT_FALSE(update());
-    }
-    now += 10000;
-    EXPECT_EQ(report(), HeatCoolReadback::FOREIGN);
+    now += 9999;
+    EXPECT_EQ(report(), HeatCoolReadback::OURS);
+    EXPECT_TRUE(controller.awaiting_readback());
+    EXPECT_FALSE(update());
+    ++now;
+    expect_given_up();
+    EXPECT_FALSE(update());  // the same decision is not repeated
+    now += 30 * 60 * 1000;
+    EXPECT_FALSE(update());
 }
 
-TEST_F(HeatCoolControllerTest, UnappliedSetpointIsRepeatedTwiceThenTheHeadWins) {
+TEST_F(HeatCoolControllerTest, RestoredOldSetpointCannotAuthorizeARepeat) {
     report_direction(0x02);
     expect_request(HeatCoolDrive::AUTO, 21);
-    for (int retry = 0; retry < 2; ++retry) {
-        now += 10000;
-        EXPECT_EQ(report(), HeatCoolReadback::OURS);
-        expect_request(HeatCoolDrive::AUTO, 21);
-    }
     now += 10000;
-    // Whether the head refuses 21 or the remote set 22 again cannot be told apart.
+    expect_given_up();
+    EXPECT_FALSE(update());
+}
+
+TEST_F(HeatCoolControllerTest, GivenUpCommandIsAcceptedWhenItShowsUpLate) {
+    room = 20.5f;
+    expect_request(HeatCoolDrive::HEAT, 21);
+    now += 10000;
+    expect_given_up();
+    now += 20000;
+    head_mode = "HEAT";
+    head_target = 21;
+    EXPECT_EQ(report(), HeatCoolReadback::OURS);
+    EXPECT_EQ(controller.drive(), HeatCoolDrive::HEAT);
+    ASSERT_TRUE(controller.confirmed().has_value());
+    EXPECT_STREQ(controller.confirmed()->mode, "HEAT");
+    EXPECT_EQ(controller.confirmed()->late_mode, nullptr);
+}
+
+TEST_F(HeatCoolControllerTest, GivenUpCommandLeavesOnADifferentDecision) {
+    room = 20.5f;
+    expect_request(HeatCoolDrive::HEAT, 21);
+    now += 10000;
+    expect_given_up();
+    room = 24;
+    now += 10 * 60 * 1000;
+    expect_request(HeatCoolDrive::COOL, 23);
+}
+
+TEST_F(HeatCoolControllerTest, RoomReplyAloneDoesNotEndTheWaitAfterAGivenUpCommand) {
+    room = 20.5f;
+    expect_command(HeatCoolDrive::HEAT, 21);
+    room = 24;
+    now += 10 * 60 * 1000;
+    expect_request(HeatCoolDrive::AUTO, 22);
+    now += 10000;
+    expect_given_up(HeatCoolDrive::HEAT);
+    room = 20.5f;
+    now += 2000;
+    EXPECT_FALSE(update(false, false).has_value());  // room reply only, e.g. after a link drop
+    room = 24;
+    now += 10 * 60 * 1000;
+    EXPECT_FALSE(update(false, false).has_value());
+    EXPECT_FALSE(update().has_value());  // the same decision on a complete poll is still not repeated
+}
+
+TEST_F(HeatCoolControllerTest, ChangedStateAtTheDeadlineIsForeign) {
+    room = 20.5f;
+    expect_request(HeatCoolDrive::HEAT, 21);
+    now += 10000;
+    head_target = 25;
     EXPECT_EQ(report(), HeatCoolReadback::FOREIGN);
 }
 
-TEST_F(HeatCoolControllerTest, ReplyWithoutASetpointThroughAllRepeatsKeepsBandControl) {
-    for (float later : {21.0f, 22.0f}) {
-        controller = {};
-        head_mode = "AUTO";
-        head_target = 22;
-        SetUp();
-        room = 20.5f;
-        expect_request(HeatCoolDrive::HEAT, 21);
-        for (int retry = 0; retry < 2; ++retry) {
-            now += 10000;
-            EXPECT_EQ(controller.settings_report("HEAT", NAN, now, poll_ms), HeatCoolReadback::OURS);
-            expect_request(HeatCoolDrive::HEAT, 21);
-        }
-        now += 10000;
-        // The head has the mode. Its setpoint was never shown, so none is recorded.
-        EXPECT_EQ(controller.settings_report("HEAT", NAN, now, poll_ms), HeatCoolReadback::OURS);
-        EXPECT_FALSE(update());
-        // The first setpoint it shows has to be the requested one.
-        EXPECT_EQ(controller.settings_report("HEAT", later, now, poll_ms),
-                  later == 21.0f ? HeatCoolReadback::OURS : HeatCoolReadback::FOREIGN);
-    }
+TEST_F(HeatCoolControllerTest, UnconfirmedHomeAssistantRequestIsNotGivenUp) {
+    room = 20.5f;
+    ASSERT_TRUE(update(true).has_value());
+    controller.transmitted(now);
+    EXPECT_FALSE(controller.give_up(now + 10000));
+    now += 10000;
+    EXPECT_EQ(report(), HeatCoolReadback::FOREIGN);
 }
 
-TEST_F(HeatCoolControllerTest, SlowPollingWaitsThreeIntervalsBeforeRepeating) {
+TEST_F(HeatCoolControllerTest, ReconnectKeepsAGivenUpCommandSuppressed) {
+    room = 20.5f;
+    expect_request(HeatCoolDrive::HEAT, 21);
+    controller.reconnected(now + 1000);
+    EXPECT_FALSE(controller.awaiting_readback());
+    EXPECT_EQ(controller.drive(), HeatCoolDrive::AUTO);
+    now += 60000;
+    EXPECT_EQ(report(), HeatCoolReadback::OURS);
+    EXPECT_FALSE(update());
+    head_mode = "HEAT";
+    head_target = 21;
+    EXPECT_EQ(report(), HeatCoolReadback::OURS);
+    EXPECT_EQ(controller.drive(), HeatCoolDrive::HEAT);
+}
+
+TEST_F(HeatCoolControllerTest, ConfirmedStateRoundTripsThroughResume) {
+    room = 20.5f;
+    expect_command(HeatCoolDrive::HEAT, 21);
+    const auto state = controller.confirmed();
+    ASSERT_TRUE(state.has_value());
+    HeatCoolController other;
+    other.resume(*state, now);
+    EXPECT_EQ(other.drive(), HeatCoolDrive::HEAT);
+    EXPECT_EQ(other.settings_report("HEAT", 21, now, poll_ms), HeatCoolReadback::OURS);
+    EXPECT_EQ(other.settings_report("HEAT", 22, now, poll_ms), HeatCoolReadback::FOREIGN);
+}
+
+TEST_F(HeatCoolControllerTest, MissingSetpointCannotConfirmTheWrite) {
+    room = 20.5f;
+    expect_request(HeatCoolDrive::HEAT, 21);
+    now += 2000;
+    EXPECT_EQ(controller.settings_report("HEAT", NAN, now, poll_ms), HeatCoolReadback::OURS);
+    now += 8000;
+    EXPECT_EQ(controller.settings_report("HEAT", NAN, now, poll_ms), HeatCoolReadback::FOREIGN);
+    EXPECT_FALSE(update());
+}
+
+TEST_F(HeatCoolControllerTest, SlowPollingWaitsThreeIntervalsForReadback) {
     poll_ms = 30000;
     room = 20.5f;
     expect_request(HeatCoolDrive::HEAT, 21);
     now += 89999;
     EXPECT_EQ(report(), HeatCoolReadback::OURS);
+    EXPECT_TRUE(controller.awaiting_readback());
     EXPECT_FALSE(update());
     ++now;
-    EXPECT_EQ(report(), HeatCoolReadback::OURS);
-    expect_request(HeatCoolDrive::HEAT, 21);
+    expect_given_up();
+    EXPECT_FALSE(update());
 }
 
-TEST_F(HeatCoolControllerTest, LateReadbackStopsTheRepeats) {
+TEST_F(HeatCoolControllerTest, RequestedPairSettlesAfterOlderReplies) {
     room = 20.5f;
     expect_request(HeatCoolDrive::HEAT, 21);
-    now += 10000;
+    now += 8000;
     EXPECT_EQ(report(), HeatCoolReadback::OURS);
     head_mode = "HEAT";
     head_target = 21;
-    EXPECT_EQ(report(), HeatCoolReadback::OURS);
-    EXPECT_FALSE(update());
-
-    // The same while the repeat waits in the queue.
-    controller = {};
-    head_mode = "AUTO";
-    head_target = 22;
-    SetUp();
-    room = 23.5f;
-    expect_request(HeatCoolDrive::COOL, 23);
-    now += 10000;
-    EXPECT_EQ(report(), HeatCoolReadback::OURS);
-    expect_decision(HeatCoolDrive::COOL, 23);
-    head_mode = "COOL";
-    head_target = 23;
-    EXPECT_EQ(report(), HeatCoolReadback::OURS);
-    controller.transmitted(now);
     EXPECT_EQ(report(), HeatCoolReadback::OURS);
     now += 30000;
     EXPECT_EQ(report(), HeatCoolReadback::OURS);
@@ -240,32 +295,24 @@ TEST_F(HeatCoolControllerTest, ReadbackTimeStartsWhenThePacketIsWritten) {
     controller.transmitted(now);
     now += 9999;
     EXPECT_EQ(report(), HeatCoolReadback::OURS);
+    EXPECT_TRUE(controller.awaiting_readback());
     EXPECT_FALSE(update());
     ++now;
-    EXPECT_EQ(report(), HeatCoolReadback::OURS);
-    // The repeat waits in the queue as long. Replies in that time use up no retry.
-    expect_decision(HeatCoolDrive::HEAT, 21);
-    now += 15000;
-    EXPECT_EQ(report(), HeatCoolReadback::OURS);
+    expect_given_up();
     EXPECT_FALSE(update());
-    controller.transmitted(now);
-    now += 10000;
-    EXPECT_EQ(report(), HeatCoolReadback::OURS);
-    expect_request(HeatCoolDrive::HEAT, 21);
-    now += 10000;
-    EXPECT_EQ(report(), HeatCoolReadback::FOREIGN);
 }
 
-TEST_F(HeatCoolControllerTest, RepeatIsTimedAcrossTheClockWrapAndWithHugePollIntervals) {
+TEST_F(HeatCoolControllerTest, ReadbackDeadlineHandlesClockWrapAndHugePollIntervals) {
     now = UINT32_MAX - 5000;
     room = 20.5f;
     expect_request(HeatCoolDrive::HEAT, 21);
     now += 9999;
     EXPECT_EQ(report(), HeatCoolReadback::OURS);
+    EXPECT_TRUE(controller.awaiting_readback());
     EXPECT_FALSE(update());
     ++now;
-    EXPECT_EQ(report(), HeatCoolReadback::OURS);
-    expect_request(HeatCoolDrive::HEAT, 21);
+    expect_given_up();
+    EXPECT_FALSE(update());
 
     // Three poll intervals would not fit in 32 bits.
     poll_ms = UINT32_MAX / 2;
@@ -291,46 +338,29 @@ TEST_F(HeatCoolControllerTest, QueuedCommandYieldsToAStateItHasNotSeen) {
     EXPECT_EQ(report(), HeatCoolReadback::FOREIGN);
 }
 
-TEST_F(HeatCoolControllerTest, QueuedHomeAssistantRequestIsNotJudgedByOlderReplies) {
+TEST_F(HeatCoolControllerTest, QueuedHomeAssistantRequestYieldsToAnUnexplainedPair) {
     low = 20;
     expect_decision(HeatCoolDrive::AUTO, 21.5f, true);
+    EXPECT_EQ(report(), HeatCoolReadback::OURS);
     head_mode = "COOL";
     head_target = 24;
-    EXPECT_EQ(report(), HeatCoolReadback::OURS);
-    controller.transmitted(now);
-    head_mode = "AUTO";
-    head_target = 21.5f;
-    EXPECT_EQ(report(), HeatCoolReadback::OURS);
-    EXPECT_FALSE(update());
-}
-
-TEST_F(HeatCoolControllerTest, HalfAppliedCommandIsNotTakenForTheRemote) {
-    // The reply shows the requested mode with the setpoint from before: the head
-    // applied the mode first, or the reply carried no setpoint and the decoder
-    // repeated the last one.
-    room = 20.5f;
-    expect_request(HeatCoolDrive::HEAT, 21);
-    head_mode = "HEAT";
-    EXPECT_EQ(report(), HeatCoolReadback::OURS);
-    EXPECT_FALSE(update());
-    head_target = 21;
-    EXPECT_EQ(report(), HeatCoolReadback::OURS);
-    EXPECT_EQ(report(), HeatCoolReadback::OURS);
-    head_target = 22;
     EXPECT_EQ(report(), HeatCoolReadback::FOREIGN);
 }
 
-TEST_F(HeatCoolControllerTest, SetpointAppliedBeforeTheModeIsNotTakenForTheRemote) {
+TEST_F(HeatCoolControllerTest, RequestedModeWithOldTargetReleases) {
     room = 20.5f;
     expect_request(HeatCoolDrive::HEAT, 21);
-    head_target = 21; // still AUTO
-    EXPECT_EQ(report(), HeatCoolReadback::OURS);
-    EXPECT_FALSE(update());
     head_mode = "HEAT";
-    EXPECT_EQ(report(), HeatCoolReadback::OURS);
+    EXPECT_EQ(report(), HeatCoolReadback::FOREIGN);
     EXPECT_FALSE(update());
-    head_mode = "AUTO";
-    EXPECT_EQ(report(), HeatCoolReadback::FOREIGN); // confirmed, so this is the remote
+}
+
+TEST_F(HeatCoolControllerTest, OldModeWithRequestedTargetReleases) {
+    room = 20.5f;
+    expect_request(HeatCoolDrive::HEAT, 21);
+    head_target = 21;
+    EXPECT_EQ(report(), HeatCoolReadback::FOREIGN);
+    EXPECT_FALSE(update());
 }
 
 TEST_F(HeatCoolControllerTest, ReplyWithoutASetpointCannotContradictOne) {
@@ -419,25 +449,19 @@ TEST_F(HeatCoolControllerTest, HeadWithoutDirectionRepliesDecidesOnTheRoomReply)
 TEST_F(HeatCoolControllerTest, ReconnectKeepsARequestFromHomeAssistantOnly) {
     room = 20.5f;
     expect_decision(HeatCoolDrive::HEAT, 21);
-    controller.reconnected();
+    controller.reconnected(now);
     EXPECT_EQ(controller.drive(), HeatCoolDrive::NONE);
 
     low = 20;
     expect_decision(HeatCoolDrive::AUTO, 21.5f, true);
-    controller.reconnected();
+    controller.reconnected(now);
     EXPECT_EQ(controller.drive(), HeatCoolDrive::AUTO);
     controller.adopt("COOL", 24, now); // the first reply after the reconnect
     EXPECT_EQ(controller.drive(), HeatCoolDrive::AUTO);
 
-    // Once written, the request is read from the head again like everything else. Its
-    // queued repeat is dropped with the session, and nothing else would end the request.
+    // An unconfirmed write cannot establish authority in a new session.
     controller.transmitted(now);
-    now += 10000;
-    EXPECT_EQ(report(), HeatCoolReadback::OURS);
-    EXPECT_TRUE(controller.queued() == false);
-    expect_decision(HeatCoolDrive::AUTO, 21.5f);
-    EXPECT_TRUE(controller.queued());
-    controller.reconnected();
+    controller.reconnected(now);
     EXPECT_EQ(controller.drive(), HeatCoolDrive::NONE);
     controller.adopt("AUTO", 22, now);
     report_direction(0x00);
@@ -497,7 +521,7 @@ TEST_F(HeatCoolControllerTest, ReplyBeforeTheWriteIsTheStateAHomeAssistantReques
     EXPECT_EQ(report(), HeatCoolReadback::FOREIGN);
 }
 
-TEST_F(HeatCoolControllerTest, UnknownSetpointIsLearnedFromAHalfAppliedRequest) {
+TEST_F(HeatCoolControllerTest, UnknownSetpointCannotExplainRequestedModeWithForeignTarget) {
     controller = {};
     controller.adopt("AUTO", NAN, now);
     report_direction(0x00);
@@ -505,7 +529,7 @@ TEST_F(HeatCoolControllerTest, UnknownSetpointIsLearnedFromAHalfAppliedRequest) 
     expect_request(HeatCoolDrive::HEAT, 21);
     head_mode = "HEAT";
     head_target = 22; // the mode first, with the setpoint AUTO had
-    EXPECT_EQ(report(), HeatCoolReadback::OURS);
+    EXPECT_EQ(report(), HeatCoolReadback::FOREIGN);
     head_target = 24;
     EXPECT_EQ(report(), HeatCoolReadback::FOREIGN);
 }
@@ -525,12 +549,7 @@ TEST_F(HeatCoolControllerTest, AdoptionWithoutASetpointLearnsTheFirstOne) {
     EXPECT_EQ(controller.settings_report("AUTO", 24, now, poll_ms), HeatCoolReadback::FOREIGN);
 }
 
-TEST_F(HeatCoolControllerTest, HalfDegreesLearnedLaterAreNotARemoteChange) {
-    // Adopted at 22 from a whole-degree reply. The head then turns out to report 22.5.
-    controller.precision_changed();
-    head_target = 22.5f;
-    EXPECT_EQ(report(), HeatCoolReadback::OURS);
-    expect_command(HeatCoolDrive::AUTO, 22);
+TEST_F(HeatCoolControllerTest, HigherPrecisionCannotSilentlyReplaceTheKnownTarget) {
     head_target = 22.5f;
     EXPECT_EQ(report(), HeatCoolReadback::FOREIGN);
 }
@@ -697,4 +716,57 @@ TEST_F(HeatCoolControllerTest, ReadbackUsesTheSetpointTheHeadCanReport) {
     EXPECT_FLOAT_EQ(HeatPumpProtocol::readback_temperature(9, false, false), 16);
 }
 
+}  // namespace
+
+namespace {
+TEST_F(HeatCoolControllerTest, OnlyACompletePollEndsTheWaitForADifferentDecision) {
+    room = 20.5f;
+    expect_request(HeatCoolDrive::HEAT, 21);
+    now += 10000;
+    expect_given_up();
+    room = 22;  // a room reply alone (no 0x09) sees the head back in the band
+    EXPECT_FALSE(update(false, false));
+    room = 20.5f;
+    now += 20 * 60 * 1000;
+    EXPECT_FALSE(update());  // HEAT 21 is still the command that was given up
+    room = 22;
+    report_direction(0x02);
+    // A complete poll in the band ends the wait, with or without an in-band command.
+    if (const auto command = update()) {
+        controller.transmitted(now);
+        head_mode = heat_cool_mode_name(command->drive);
+        head_target = command->setpoint;
+        EXPECT_EQ(report(), HeatCoolReadback::OURS);
+    }
+    room = 20.5f;
+    now += 20 * 60 * 1000;
+    expect_request(HeatCoolDrive::HEAT, 21);
+}
+}  // namespace
+
+namespace {
+TEST_F(HeatCoolControllerTest, GivenUpCommandShowingUpMuchLaterIsTheRemote) {
+    room = 20.5f;
+    expect_request(HeatCoolDrive::HEAT, 21);
+    now += 10000;
+    expect_given_up();
+    now += 2 * 60 * 1000;
+    EXPECT_EQ(report(), HeatCoolReadback::OURS);  // still AUTO 22
+    head_mode = "HEAT";
+    head_target = 21;
+    EXPECT_EQ(report(), HeatCoolReadback::FOREIGN);
+}
+
+TEST_F(HeatCoolControllerTest, LateAcceptanceScalesWithSlowPolling) {
+    poll_ms = 60000;
+    room = 20.5f;
+    expect_request(HeatCoolDrive::HEAT, 21);
+    now += 180000;
+    expect_given_up();
+    now += 5 * 60 * 1000;  // five slow polls later
+    head_mode = "HEAT";
+    head_target = 21;
+    EXPECT_EQ(report(), HeatCoolReadback::OURS);
+    EXPECT_EQ(controller.drive(), HeatCoolDrive::HEAT);
+}
 }  // namespace

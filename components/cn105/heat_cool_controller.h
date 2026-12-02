@@ -79,10 +79,12 @@ enum class HeatCoolReadback : uint8_t { OURS, FOREIGN };
 //
 // The IR remote and other controllers stay in charge. A request passes three stages:
 // decided (update() returned it), written (transmitted()) and confirmed (a settings
-// reply shows it). A reply with a mode or setpoint that neither the request nor the
-// state from before it explains is FOREIGN, and the caller then stops band control.
-// So is a head that still does not show a request after READBACK_RETRIES repeats:
-// band control never guesses that a setpoint it did not ask for is the head's limit.
+// reply shows it). A complete older state can arrive while a write is being applied.
+// Wait for the requested pair without retransmitting: even the exact old pair can
+// have been deliberately restored by IR. An unexplained pair releases immediately.
+// An automatic command that is still not shown at the deadline, while the head keeps
+// showing the state from before it, is given up without a release: band control
+// keeps that state, does not repeat the command, and accepts it if it shows up late.
 class HeatCoolController {
  public:
     HeatCoolDrive drive() const { return drive_; }
@@ -98,100 +100,141 @@ class HeatCoolController {
 
     /// A settings reply from a running head.
     /// @param target  the setpoint in the reply, NaN when the reply carries none of its own
-    HeatCoolReadback settings_report(const char *mode, float target, uint32_t now, uint32_t poll_ms) {
+    /// @param coarse  only whole degrees in this reply from a known half-degree head
+    HeatCoolReadback settings_report(const char *mode, float target, uint32_t now, uint32_t poll_ms,
+                                     bool coarse = false, bool isee = false) {
         if (drive_ == HeatCoolDrive::NONE || mode == nullptr) return HeatCoolReadback::OURS;
         const bool valid = std::isfinite(target);
-        const auto same = [&](const char *known) { return known != nullptr && std::strcmp(mode, known) == 0; };
-        // A reply without a setpoint cannot contradict one, and neither can a setpoint
-        // that was never read.
-        const auto shows = [&](const char *known_mode, float known_target) {
-            return same(known_mode) && (!valid || !std::isfinite(known_target) || target == known_target);
+        // A mode SET encodes a plain mode. Only the pre-write report can include i-See.
+        const auto shows = [&](const char *known_mode, float known_target, bool known_isee = false) {
+            return known_mode != nullptr && isee == known_isee && std::strcmp(mode, known_mode) == 0 &&
+                   (!valid || !std::isfinite(known_target) || target == (coarse ? std::trunc(known_target) : known_target));
         };
-        if (!awaiting_) {
-            if (seen_mode_ == nullptr) return HeatCoolReadback::OURS;
-            if (!shows(seen_mode_, seen_target_)) return HeatCoolReadback::FOREIGN;
-            if (valid && !std::isfinite(seen_target_)) {
-                // The first setpoint the head shows in this mode. After a request it has
-                // to be the requested one.
-                if (std::isfinite(last_target_) && target != last_target_) return HeatCoolReadback::FOREIGN;
-                seen_target_ = last_target_ = target;
-            }
+        if (awaiting_ && written_ && valid && !coarse && shows(heat_cool_mode_name(drive_), last_target_)) {
+            confirm(heat_cool_mode_name(drive_), target);
             return HeatCoolReadback::OURS;
         }
-        if (!written_) {
-            // Nothing has left yet, so the reply shows what the request is about to replace.
-            if (user_request_) {
-                // Home Assistant asked for that. The reply is the state from before the request.
-                if (!same(seen_mode_)) seen_target_ = NAN;
-                seen_mode_ = mode;
-                if (valid) seen_target_ = target;
-                return HeatCoolReadback::OURS;
-            }
-            // Band control on its own must not replace a state it has not seen.
-            if (seen_mode_ != nullptr && !shows(seen_mode_, seen_target_)) return HeatCoolReadback::FOREIGN;
-            if (valid && !std::isfinite(seen_target_)) seen_target_ = target;
+        if (late_mode_ != nullptr && late_expired(now - late_ms_, poll_ms)) late_mode_ = nullptr;
+        if (!awaiting_ && late_mode_ != nullptr && valid && !coarse && shows(late_mode_, late_target_)) {
+            // A command given up at its deadline was applied after all.
+            drive_ = drive_named(late_mode_);
+            switched_ms_ = now;
+            last_target_ = late_target_;
+            confirm(late_mode_, target);
             return HeatCoolReadback::OURS;
         }
-        const bool requested_mode = same(heat_cool_mode_name(drive_));
-        if (requested_mode && valid && target == last_target_) return settle(target);
-        if (seen_mode_ == nullptr) {
-            // Requested without a known state: the first reply that differs is the
-            // state from before the request.
+        // Learn an unknown baseline only before transmission. A later unknown value
+        // might have been chosen with the remote.
+        if (seen_mode_ == nullptr && !written_) {
             seen_mode_ = mode;
-            seen_target_ = target;
-        } else if (valid && !std::isfinite(seen_target_) && (requested_mode || same(seen_mode_))) {
-            seen_target_ = target;
+            seen_isee_ = isee;
         }
-        // A reply can predate the request or show it applied in part, the mode or the
-        // setpoint first. Every value in such a reply is one the head had or was sent.
-        // Anything else was chosen by someone else.
-        const bool known_mode = requested_mode || same(seen_mode_) || same(prior_mode_);
-        const bool known_target = !valid || target == last_target_ || target == seen_target_ ||
-                                  (prior_mode_ != nullptr && target == prior_target_);
-        if (!known_mode || !known_target) {
-            resend_ = false;
-            return HeatCoolReadback::FOREIGN;
+        if (shows(seen_mode_, seen_target_, seen_isee_)) {
+            if (valid && !std::isfinite(seen_target_) && !written_) {
+                seen_target_ = target;
+                if (!awaiting_) last_target_ = target;
+            }
+        } else {
+            const bool possible_late_reply = awaiting_ && written_ &&
+                (seen_mode_ == nullptr || shows(prior_mode_, prior_target_) ||
+                 ((!valid || coarse) && shows(heat_cool_mode_name(drive_), last_target_)));
+            if (!possible_late_reply) return HeatCoolReadback::FOREIGN;
         }
-        if (queued_ || resend_ || !elapsed(now - sent_ms_, poll_ms)) return HeatCoolReadback::OURS;
-        if (retries_ > 0) {
-            --retries_;
-            resend_ = true;
-            return HeatCoolReadback::OURS;
+        if (awaiting_ && written_ && readback_expired(now - sent_ms_, poll_ms)) {
+            const bool unchanged = shows(seen_mode_, seen_target_, seen_isee_);
+            if (!unchanged || !give_up(now)) return HeatCoolReadback::FOREIGN;
         }
-        // The head has the mode and shows no setpoint to compare: carry on without one.
-        if (requested_mode && !valid) return settle(NAN);
-        // It keeps its own mode or setpoint. Follow the head instead of asking forever.
-        return HeatCoolReadback::FOREIGN;
+        return HeatCoolReadback::OURS;
     }
 
-    /// A settings reply that shows the head off.
-    /// @return true when a written request has had its time: the head was not switched
-    ///         on, or was switched off again, and band control has nothing left to wait for
+    /// The deadline of a written automatic command passed without a settings reply that
+    /// shows it. Keep the state confirmed before it and do not repeat it. A request from
+    /// Home Assistant is not given up this way: it ends band control, so the user sees
+    /// what the head does.
+    /// @return false when there is nothing band control can keep
+    bool give_up(uint32_t now) {
+        if (!awaiting_ || !written_ || user_request_) return false;
+        const HeatCoolDrive kept = drive_named(seen_mode_);
+        if (kept == HeatCoolDrive::NONE || !std::isfinite(seen_target_)) return false;
+        late_mode_ = heat_cool_mode_name(drive_);
+        late_target_ = last_target_;
+        late_ms_ = now;
+        suppressed_ = HeatCoolCommand{drive_, last_target_};
+        drive_ = kept;
+        switched_ms_ = now;
+        last_target_ = seen_target_;
+        awaiting_ = written_ = false;
+        prior_mode_ = nullptr;
+        return true;
+    }
+
+    /// What a restart needs to resume: the mode and setpoint last confirmed, and an
+    /// automatic command written after it that the head has not shown (not repeated
+    /// after the restart, accepted if it shows up). Empty without band control, and
+    /// while a request from Home Assistant is unconfirmed.
+    struct Confirmed {
+        const char *mode;
+        float target;
+        bool isee;
+        const char *late_mode;  // accepted if it shows up
+        float late_target;
+        const char *held_mode;  // not decided again until the decision changes
+        float held_target;
+    };
+    std::optional<Confirmed> confirmed() const {
+        if (drive_ == HeatCoolDrive::NONE || seen_mode_ == nullptr || !std::isfinite(seen_target_)) return std::nullopt;
+        if (!awaiting_) {
+            const char *held = suppressed_ ? heat_cool_mode_name(suppressed_->drive) : nullptr;
+            return Confirmed{seen_mode_, seen_target_, seen_isee_, late_mode_, late_target_,
+                             held, suppressed_ ? suppressed_->setpoint : NAN};
+        }
+        if (written_ && !user_request_) {
+            const char *pending = heat_cool_mode_name(drive_);
+            return Confirmed{seen_mode_, seen_target_, seen_isee_, pending, last_target_, pending, last_target_};
+        }
+        return std::nullopt;
+    }
+
+    /// Start from a confirmed state kept across a reconnect or a restart. The next
+    /// settings reply checks it like any other.
+    void resume(const Confirmed &state, uint32_t now) {
+        *this = {};
+        adopt(state.mode, state.target, now);
+        if (drive_ == HeatCoolDrive::NONE) return;
+        seen_isee_ = state.isee;
+        const HeatCoolDrive held = drive_named(state.held_mode);
+        if (held != HeatCoolDrive::NONE && std::isfinite(state.held_target))
+            suppressed_ = HeatCoolCommand{held, state.held_target};
+        const HeatCoolDrive late = drive_named(state.late_mode);
+        if (late == HeatCoolDrive::NONE || !std::isfinite(state.late_target)) return;
+        late_mode_ = heat_cool_mode_name(late);
+        late_target_ = state.late_target;
+        late_ms_ = now;
+    }
+
+    /// An explicit switch-on may still see the OFF from before its write.
     bool off_report(uint32_t now, uint32_t poll_ms) const {
-        return awaiting_ && written_ && !queued_ && elapsed(now - sent_ms_, poll_ms);
+        return awaiting_ && written_ && readback_expired(now - sent_ms_, poll_ms);
     }
 
     /// The mode and setpoint the head last reported, before Home Assistant takes band
-    /// control. A reply that shows them again after the request is not a remote's choice.
+    /// control. An unchanged reply is ambiguous until the readback deadline.
     /// @param target        NaN when no setpoint is known
     /// @param command_age   time since a power, mode or setpoint command was last written
-    ///                      to the head. A recent one may not show in that report yet, so
-    ///                      the state from before the request is then learned from the
-    ///                      first reply instead.
-    void observed(const char *mode, float target, uint32_t command_age, uint32_t poll_ms) {
-        if (drive_ != HeatCoolDrive::NONE || !elapsed(command_age, poll_ms)) return;
+    ///                      to the head. A recent write may not show in the cache yet.
+    void observed(const char *mode, float target, uint32_t command_age, uint32_t poll_ms, bool isee = false) {
+        if (drive_ != HeatCoolDrive::NONE || !readback_expired(command_age, poll_ms)) return;
         seen_mode_ = mode;
         seen_target_ = target;
+        seen_isee_ = isee;
     }
 
-    /// Takes over the drive a head already runs, after a reboot or a reconnect.
+    /// Seed the drive from a confirmed state retained across a reconnect.
     /// @param target  NaN when the reply carries no setpoint of its own
     void adopt(const char *mode, float target, uint32_t now) {
-        if (drive_ != HeatCoolDrive::NONE || mode == nullptr) return;
-        if (std::strcmp(mode, "HEAT") == 0) drive_ = HeatCoolDrive::HEAT;
-        else if (std::strcmp(mode, "COOL") == 0) drive_ = HeatCoolDrive::COOL;
-        else if (std::strcmp(mode, "AUTO") == 0) drive_ = HeatCoolDrive::AUTO;
-        else return;
+        if (drive_ != HeatCoolDrive::NONE) return;
+        drive_ = drive_named(mode);
+        if (drive_ == HeatCoolDrive::NONE) return;
         switched_ms_ = now;
         last_target_ = target;
         seen_mode_ = heat_cool_mode_name(drive_);
@@ -203,34 +246,27 @@ class HeatCoolController {
         last_report_ms_ = now;
     }
 
-    /// The connection to the head was set up again. A request from Home Assistant that
-    /// has not been written still stands. Everything else is read from the head again:
-    /// the caller drops a queued repeat, so nothing would be left to end that request.
-    void reconnected() {
-        if (!(awaiting_ && user_request_ && !written_)) *this = {};
+    /// Revalidate the last confirmed pair on reconnect. Keep an unsent HA request.
+    /// A written automatic command that is still unconfirmed is not repeated: the new
+    /// session starts from the state before it, and accepts the command if it shows up.
+    void reconnected(uint32_t now) {
+        if (awaiting_ && user_request_ && !written_) return;
+        const auto state = confirmed();
+        *this = {};
+        if (state) resume(*state, now);
     }
-
-    /// The head turned out to report half degrees. A setpoint learned in whole degrees
-    /// is a coarser reading of the same one, not a different one.
-    void precision_changed() {
-        seen_target_ = prior_target_ = NAN;
-        if (!awaiting_) last_target_ = NAN;
-    }
-
-    /// The last returned command is still waiting to be written.
-    bool queued() const { return queued_; }
 
     /// A written request from Home Assistant has not been confirmed or given up. It can
     /// start from OFF, DRY or FAN, so until then a reply can show a state band control
     /// does not run in, such as the power without the mode.
     bool in_flight() const { return awaiting_ && written_ && user_request_; }
+    bool awaiting_readback() const { return awaiting_ && written_; }
 
     /// The packet that carries the last returned command has been written.
     /// @param target  the setpoint a reply shows for the bytes that were written. The
     ///                encoding can change between the decision and the write.
     void transmitted(uint32_t now, float target = NAN) {
-        if (!queued_) return;
-        queued_ = false;
+        if (!awaiting_ || written_) return;
         written_ = true;
         sent_ms_ = now;
         if (std::isfinite(target)) last_target_ = target;
@@ -238,21 +274,16 @@ class HeatCoolController {
 
     /// @param pending          a command is queued or being written
     /// @param user_command     Home Assistant selected HEAT_COOL or edited the band
-    /// @param direction_reply  called for the 0x09 reply of a poll
+    /// @param direction_reply  the latest telemetry included a direction reply
     /// @param quantize         the setpoint the head reports back for a requested one
     template <typename Quantize>
-    std::optional<HeatCoolCommand> update(float room, float low, float high, bool pending, bool user_command,
-                                          bool direction_reply, uint32_t now, uint32_t poll_ms, Quantize quantize) {
+    std::optional<HeatCoolCommand> next_command(float room, float low, float high, bool pending, bool user_command,
+                                                bool direction_reply, uint32_t now, uint32_t poll_ms, Quantize quantize) {
         expire_direction(now, poll_ms);
         if (!std::isfinite(low) || !std::isfinite(high) || low > high) return std::nullopt;
         if (!user_command) {
             if (pending || awaiting_direction_ || drive_ == HeatCoolDrive::NONE || !std::isfinite(room))
                 return std::nullopt;
-            if (resend_) {
-                resend_ = false;
-                queued_ = true;
-                return HeatCoolCommand{drive_, last_target_};
-            }
             if (awaiting_) return std::nullopt;
             // The room reply precedes the 0x09 reply. Leaving AUTO on the direction of
             // the previous poll could pick HEAT just as AUTO starts to heat.
@@ -265,24 +296,42 @@ class HeatCoolController {
         if (next == HeatCoolDrive::HEAT) setpoint = low;
         if (next == HeatCoolDrive::COOL) setpoint = high;
         const float target = quantize(setpoint);
+        if (suppressed_ && !user_command && suppressed_->drive == next && suppressed_->setpoint == target)
+            return std::nullopt;  // given up at its deadline: wait for a different decision
+        // Only a decision on a complete poll (room and direction) ends that wait. A room
+        // reply alone can see an expired direction after a link drop.
+        if (user_command || direction_reply) suppressed_.reset();
         if (!user_command && !changed && last_target_ == target) return std::nullopt;
+        return HeatCoolCommand{next, setpoint};
+    }
+
+    void requested(HeatCoolDrive next, float target, bool user_command, uint32_t now) {
         // A written request this one overtakes can still show up in a reply.
         if (awaiting_ && written_) {
             prior_mode_ = heat_cool_mode_name(drive_);
             prior_target_ = last_target_;
         } else if (!awaiting_) {
-            prior_mode_ = nullptr;
+            prior_mode_ = late_mode_;
+            prior_target_ = late_target_;
         }
-        if (changed) {
+        late_mode_ = nullptr;
+        suppressed_.reset();
+        if (next != drive_) {
             drive_ = next;
             switched_ms_ = now;
         }
         last_target_ = target;
-        awaiting_ = queued_ = true;
-        written_ = resend_ = false;
+        awaiting_ = true;
+        written_ = false;
         user_request_ = user_command;
-        retries_ = READBACK_RETRIES;
-        return HeatCoolCommand{next, setpoint};
+    }
+
+    template <typename Quantize>
+    std::optional<HeatCoolCommand> update(float room, float low, float high, bool pending, bool user_command,
+                                          bool direction_reply, uint32_t now, uint32_t poll_ms, Quantize quantize) {
+        auto command = next_command(room, low, high, pending, user_command, direction_reply, now, poll_ms, quantize);
+        if (command) requested(command->drive, quantize(command->setpoint), user_command, now);
+        return command;
     }
 
     std::optional<HeatCoolCommand> update(float room, float low, float high, bool pending, bool user_command,
@@ -291,21 +340,32 @@ class HeatCoolController {
                       [](float setpoint) { return setpoint; });
     }
 
+    // Allow at least ten seconds and three poll intervals, without overflowing poll_ms * 3.
+    static bool readback_expired(uint32_t age, uint32_t poll_ms) { return age >= READBACK_MS && age / 3 >= poll_ms; }
+    // A given-up command is still accepted for two minutes and six poll intervals. Later,
+    // the same mode and setpoint are a choice made with the remote.
+    static bool late_expired(uint32_t age, uint32_t poll_ms) { return age >= LATE_ECHO_MS && age / 6 >= poll_ms; }
+
  private:
     static constexpr float SWITCH_MARGIN = 0.5f;
     static constexpr uint32_t MIN_DWELL_MS = 10 * 60 * 1000;
     static constexpr uint32_t READBACK_MS = 10 * 1000;
-    static constexpr uint8_t READBACK_RETRIES = 2;
+    static constexpr uint32_t LATE_ECHO_MS = 2 * 60 * 1000;
     static constexpr uint32_t DIRECTION_TIMEOUT_MS = 60 * 1000;
-    // Time for a reply to show a written request: three poll intervals, ten seconds
-    // on a typical installation. Earlier replies can predate the request.
-    static bool elapsed(uint32_t age, uint32_t poll_ms) { return age >= READBACK_MS && age / 3 >= poll_ms; }
-    HeatCoolReadback settle(float target) {
-        seen_mode_ = heat_cool_mode_name(drive_);
+    static HeatCoolDrive drive_named(const char *mode) {
+        if (mode == nullptr) return HeatCoolDrive::NONE;
+        if (std::strcmp(mode, "HEAT") == 0) return HeatCoolDrive::HEAT;
+        if (std::strcmp(mode, "COOL") == 0) return HeatCoolDrive::COOL;
+        if (std::strcmp(mode, "AUTO") == 0) return HeatCoolDrive::AUTO;
+        return HeatCoolDrive::NONE;
+    }
+    void confirm(const char *mode, float target) {
+        seen_mode_ = mode;
+        seen_isee_ = false;
         seen_target_ = target;
-        prior_mode_ = nullptr;
-        awaiting_ = queued_ = written_ = resend_ = false;
-        return HeatCoolReadback::OURS;
+        awaiting_ = written_ = false;
+        prior_mode_ = late_mode_ = nullptr;
+        suppressed_.reset();
     }
     void expire_direction(uint32_t now, uint32_t poll_ms) {
         // Allow three slow poll cycles, with a one-minute floor on typical installations.
@@ -323,19 +383,21 @@ class HeatCoolController {
     bool direction_live_ = false;      // the head answers 0x09
     bool awaiting_direction_ = false;  // adopted a running drive, no 0x09 reply since
     bool awaiting_ = false;            // the last request is not confirmed by a settings reply
-    bool queued_ = false;              // ... and its packet has not been written
     bool written_ = false;             // ... and it has been written at least once
     bool user_request_ = false;        // ... and Home Assistant asked for it
-    bool resend_ = false;              // the next automatic update repeats the last request
-    uint8_t retries_ = 0;
     uint32_t last_report_ms_ = 0;
     uint32_t switched_ms_ = 0;
     uint32_t sent_ms_ = 0;
     float last_target_ = NAN;           // setpoint of the last request, as the head reports it
     const char *seen_mode_ = nullptr;   // last mode and setpoint the head reported and we accepted
+    bool seen_isee_ = false;
     float seen_target_ = NAN;
     const char *prior_mode_ = nullptr;  // written request that was replaced before a reply showed it
     float prior_target_ = NAN;
+    const char *late_mode_ = nullptr;   // automatic command given up at its deadline, accepted if it shows up
+    float late_target_ = NAN;
+    uint32_t late_ms_ = 0;
+    std::optional<HeatCoolCommand> suppressed_;  // ... and not decided again until the decision changes
 };
 
 }  // namespace cn105_protocol
